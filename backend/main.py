@@ -461,15 +461,17 @@ async def snapshot_status():
     db = await database.get_db()
     try:
         cur = await db.execute(
-            """SELECT league, MAX(timestamp) AS last_snapshot FROM snapshots GROUP BY league"""
+            """SELECT league, MAX(timestamp) AS last_snapshot, COUNT(*) AS row_count
+               FROM snapshots GROUP BY league"""
         )
-        leagues = {r["league"]: r["last_snapshot"] for r in await cur.fetchall()}
+        rows = await cur.fetchall()
     finally:
         await db.close()
     footprint = database.storage_footprint()
     return {
-        "last_snapshot_per_league": leagues,
-        "total_rows": await database.count_rows(),
+        "last_snapshot_per_league": {r["league"]: r["last_snapshot"] for r in rows},
+        "rows_per_league": {r["league"]: r["row_count"] for r in rows},
+        "total_rows": sum(r["row_count"] for r in rows),
         "storage_bytes": footprint,
         "storage_limit_bytes": database.MAX_DATABASE_BYTES + database.MAX_WAL_BYTES,
         "snapshot_retention_days": database.SNAPSHOT_RETENTION_DAYS,

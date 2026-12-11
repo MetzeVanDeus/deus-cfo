@@ -76,3 +76,98 @@ describe('App shared-league contracts', () => {
     expect(screen.queryByText('DEPLOY')).not.toBeInTheDocument()
   })
 })
+
+describe('Data readiness', () => {
+  const readiness = () => within(screen.getByRole('region', { name: 'Data readiness' }))
+  const counts = { total_rows: 93, rows_per_league: { Old: 91, New: 2 }, last_snapshot_per_league: {} }
+
+  it('keeps snapshot counts local to the active league and never substitutes the database total', async () => {
+    installFakeApi(base('Old', {
+      'GET /snapshot/status': counts,
+      'GET /coverage': [{ league: 'Old', source: 'poe.ninja', hours_present: 8 }],
+    }))
+    render(<App />)
+    await screen.findByText('SIGNALS READY')
+    expect(readiness().getByText('91')).toBeInTheDocument()
+    await switchLeague('New League')
+    await screen.findByRole('heading', { name: /Active league New/ })
+    expect(await readiness().findByText('2')).toBeInTheDocument()
+    expect(readiness().getByText('SIGNALS WAITING')).toBeInTheDocument()
+    expect(readiness().queryByText('93')).not.toBeInTheDocument()
+  })
+
+  it('recovers from a failed read without starting an import on a status refresh', async () => {
+    const coverage = vi.fn().mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce([]).mockResolvedValue([{ league: 'Old', source: 'poe.ninja', hours_present: 5 }])
+    const calls = installFakeApi(base('Old', {
+      'GET /coverage': coverage,
+      'GET /market/history/status': { status: 'idle' },
+    }))
+    render(<App />)
+    await userEvent.click(await screen.findByRole('button', { name: 'RETRY' }))
+    await screen.findByText('SIGNALS WAITING')
+    expect(readiness().getByText('Snapshot rows').nextElementSibling).toHaveTextContent('—')
+    await userEvent.click(readiness().getByRole('button', { name: 'REFRESH STATUS' }))
+    expect(await screen.findByText('SIGNALS READY')).toBeInTheDocument()
+    expect(calls.some((c) => c.path === '/market/history/backfill')).toBe(false)
+  })
+
+  it('does not credit another league’s completed history to the active one', async () => {
+    installFakeApi(base('New', {
+      'GET /market/history/status': vi.fn()
+        .mockResolvedValueOnce({ status: 'running', league: 'Old' })
+        .mockResolvedValue({ status: 'completed', league: 'Old', rows_stored: 81 }),
+    }))
+    render(<App />)
+    expect(await screen.findByText(/Importing market history for Old/)).toBeInTheDocument()
+    expect(await screen.findByText(/No import confirmed for New/, {}, { timeout: 3000 })).toBeInTheDocument()
+    expect(readiness().getByText('SIGNALS WAITING')).toBeInTheDocument()
+    expect(readiness().getByRole('button', { name: 'LOAD MARKET HISTORY' })).toBeEnabled()
+  })
+
+  it('discards a late import start and resets busy controls when switching leagues', async () => {
+    const late = deferred()
+    installFakeApi(base('Old', {
+      'GET /coverage': [{ league: 'Old', source: 'poe.ninja', hours_present: 8 }],
+      'GET /market/history/status': { status: 'idle' },
+      'POST /market/history/backfill': () => late.promise,
+    }))
+    render(<App />)
+    await userEvent.click(await screen.findByRole('button', { name: 'LOAD MARKET HISTORY' }))
+    await switchLeague('New League')
+    await screen.findByRole('heading', { name: /Active league New/ })
+    await act(async () => late.resolve({ status: 'started', league: 'Old' }))
+    expect(await readiness().findByRole('button', { name: 'LOAD MARKET HISTORY' })).toBeEnabled()
+    expect(readiness().queryByText(/Importing market history for Old/)).not.toBeInTheDocument()
+  })
+
+  it('can start initial collection after another league finished importing', async () => {
+    const start = vi.fn().mockResolvedValue({ status: 'started', league: 'New' })
+    installFakeApi(base('New', {
+      'GET /market/history/status': { status: 'completed', league: 'Old' },
+      'POST /market/history/backfill': start,
+    }))
+    render(<App />)
+    expect(await screen.findByText(/Importing market history for New/)).toBeInTheDocument()
+    expect(start).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(start.mock.calls[0][0].data)).toEqual({ league: 'New' })
+  })
+
+  it('stops polling after repeated failures and can reconnect', async () => {
+    const status = vi.fn().mockResolvedValueOnce({ status: 'running', league: 'Old' })
+      .mockRejectedValue(new Error('offline'))
+    installFakeApi(base('Old', { 'GET /market/history/status': status }))
+    vi.useFakeTimers()
+    try {
+      await act(async () => { render(<App />) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(10000) })
+      expect(status).toHaveBeenCalledTimes(4)
+      expect(screen.getByText(/Lost contact/)).toBeInTheDocument()
+      status.mockResolvedValue({ status: 'idle' })
+      await act(async () => { screen.getByRole('button', { name: 'RETRY' }).click() })
+      expect(screen.getByText('SIGNALS WAITING')).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
