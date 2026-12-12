@@ -104,7 +104,7 @@ function App() {
       ) : (
         <section className="terminal-panel league-panel" aria-labelledby="league-heading"><div><div className="eyebrow">SHARED MARKET CONTEXT</div><h2 id="league-heading">{migrationRequired ? 'League migration' : selectedLeague ? 'Active league' : 'First-run league'}</h2><p className="muted">The UI and collector intentionally use one local league setting. Choose a live league, then save it.</p></div><div className="league-controls"><select className="input" aria-label="Configured league" value={leagueDraft} onChange={(event) => setLeagueDraft(event.target.value)}><option value="">Choose a live league</option>{leagues.map((league) => <option key={league.id} value={league.id}>{league.name || league.text || league.id}</option>)}</select><button className="btn-primary" disabled={!draftIsLive || savingLeague} onClick={saveLeague} title={!draftIsLive ? 'Choose a live league' : undefined}>{savingLeague ? 'SAVING…' : 'SAVE LEAGUE'}</button></div>{leagueMessage && <p className="muted" role="status">{leagueMessage}</p>}</section>
       )}
-      {selectedLeague && <ReadinessPanel league={selectedLeague} />}
+      {selectedLeague && <ReadinessPanel key={selectedLeague} league={selectedLeague} />}
       {['dashboard', 'signals', 'explorer'].includes(activeTab) && <div className="history-control"><label htmlFor="history-window">History window</label><select id="history-window" className="input" value={historyHours} onChange={(event) => setHistoryHours(Number(event.target.value))}><option value="24">24 hours</option><option value="72">72 hours</option><option value="168">7 days</option></select></div>}
       <ErrorBoundary key={`${activeTab}:${selectedLeague}`}><div id="main-content" role="tabpanel" aria-labelledby={`tab-${activeTab}`}>{activeTab === 'cfo' && <div className="cfo-stage"><CFOTab selectedLeague={selectedLeague} /></div>}{activeTab === 'dashboard' && <DashboardTab categories={categories} selectedLeague={selectedLeague} historyHours={historyHours} />}{activeTab === 'signals' && <SignalsTab selectedLeague={selectedLeague} historyHours={historyHours} />}{activeTab === 'explorer' && <ExplorerTab categories={categories} selectedLeague={selectedLeague} historyHours={historyHours} />}{activeTab === 'strategies' && <StrategiesTab categories={categories} selectedLeague={selectedLeague} />}{activeTab === 'profit-routes' && <ProfitRoutesTab categories={categories} selectedLeague={selectedLeague} />}</div></ErrorBoundary>
     </main>
@@ -119,20 +119,35 @@ class ErrorBoundary extends React.Component {
   render() { return this.state.crashed ? <ErrorState message="This view crashed." onRetry={() => window.location.reload()} /> : this.props.children }
 }
 
+const isImportActive = (status) => ['running', 'started', 'in_progress'].includes(status)
+
+function leagueCoverage(rows, league) {
+  if (!Array.isArray(rows)) throw new Error('Invalid coverage')
+  return rows.filter((row) => row.league === league)
+}
+
+function signalSamples(coverage) {
+  return coverage
+    .filter((row) => row.source === 'poe.ninja')
+    .reduce((best, row) => Number.isSafeInteger(row.hours_present) ? Math.max(best, row.hours_present) : best, 0)
+}
+
 function ReadinessPanel({ league }) {
   const [coverage, setCoverage] = useState([])
   const [status, setStatus] = useState(null)
   const [loading, setLoading] = useState(true)
   const [backfilling, setBackfilling] = useState(false)
   const [historyStarting, setHistoryStarting] = useState(false)
+  const [refresh, setRefresh] = useState(0)
   const [message, setMessage] = useState('')
+  const [exchangeMessage, setExchangeMessage] = useState('')
   const [loadError, setLoadError] = useState('')
   const [backfillState, setBackfillState] = useState(null)
   const [historyState, setHistoryState] = useState(null)
 
   useEffect(() => {
     let cancelled = false
-    setLoading(true); setMessage(''); setLoadError('')
+    setLoading(true); setMessage(''); setExchangeMessage('')
     Promise.all([
       api.get('/coverage', { params: { league } }),
       api.get('/snapshot/status'),
@@ -140,17 +155,19 @@ function ReadinessPanel({ league }) {
       api.get('/market/history/status'),
     ]).then(async ([coverageResponse, statusResponse, cxResponse, historyResponse]) => {
       if (cancelled) return
-      const rows = Array.isArray(coverageResponse.data) ? coverageResponse.data : []
-      const samples = rows
-        .filter((row) => row.source === 'poe.ninja')
-        .reduce((max, row) => Math.max(max, Number(row.hours_present || 0)), 0)
+      const rows = leagueCoverage(coverageResponse.data, league)
+      const history = historyResponse.data
+      setLoadError('')
       setCoverage(rows)
       setStatus(statusResponse.data)
       setBackfillState(cxResponse.data)
-      setHistoryState(historyResponse.data)
-      if (samples < 5 && historyResponse.data?.status === 'idle') {
+      setHistoryState(history)
+      // The importer is shared across leagues. A finished import for another
+      // league must not suppress first-run collection here.
+      const otherLeague = history?.league && history.league !== league
+      const canStart = history?.status === 'idle' || (otherLeague && ['completed', 'failed'].includes(history.status))
+      if (refresh === 0 && signalSamples(rows) < 5 && canStart) {
         setHistoryStarting(true)
-        setMessage('Loading real market history for immediate signal analysis…')
         try {
           const { data } = await api.post('/market/history/backfill', { league })
           if (!cancelled) setHistoryState(data)
@@ -166,46 +183,52 @@ function ReadinessPanel({ league }) {
       if (!cancelled) setLoading(false)
     })
     return () => { cancelled = true }
-  }, [league])
+  }, [league, refresh])
 
   useEffect(() => {
-    if (backfillState?.backfill_status !== 'running') return
+    if (loadError || backfillState?.backfill_status !== 'running') return
     let cancelled = false
     let timer
+    let failures = 0
     const poll = async () => {
       try {
         const { data } = await api.get('/cx/status')
         if (cancelled) return
         if (data?.backfill_status === 'running') {
           setBackfillState(data)
+          failures = 0
           timer = setTimeout(poll, 1000)
           return
         }
         const response = await api.get('/coverage', { params: { league } })
         if (cancelled) return
+        setCoverage(leagueCoverage(response.data, league))
         setBackfillState(data)
-        setCoverage(Array.isArray(response.data) ? response.data : [])
-        setMessage(data?.backfill_status === 'failed'
-          ? 'Currency Exchange backfill failed; retry when the upstream is available.'
-          : `Currency Exchange backfill processed ${data?.backfill_hours_processed ?? 0} hours; exchange history is stored.`)
+        setExchangeMessage(data?.backfill_status === 'completed'
+          ? `Currency Exchange backfill finished. Check exchange history hours for ${league}.`
+          : 'Currency Exchange backfill did not finish. Retry when the upstream is available.')
       } catch {
-        if (!cancelled) timer = setTimeout(poll, 2000)
+        if (cancelled) return
+        if (++failures < 3) timer = setTimeout(poll, 2000)
+        else setLoadError('Lost contact with the collector. Retry to check progress.')
       }
     }
     timer = setTimeout(poll, 1000)
     return () => { cancelled = true; clearTimeout(timer) }
-  }, [backfillState?.backfill_status, league])
+  }, [backfillState?.backfill_status, league, loadError])
 
   useEffect(() => {
-    if (historyState?.status !== 'running' && historyState?.status !== 'started' && historyState?.status !== 'in_progress') return
+    if (loadError || !isImportActive(historyState?.status)) return
     let cancelled = false
     let timer
+    let failures = 0
     const poll = async () => {
       try {
         const { data } = await api.get('/market/history/status')
         if (cancelled) return
-        if (data?.status === 'running') {
+        if (isImportActive(data?.status)) {
           setHistoryState(data)
+          failures = 0
           timer = setTimeout(poll, 1000)
           return
         }
@@ -214,23 +237,29 @@ function ReadinessPanel({ league }) {
           api.get('/snapshot/status'),
         ])
         if (cancelled) return
+        setCoverage(leagueCoverage(coverageResponse.data, league))
         setHistoryState(data)
-        setCoverage(Array.isArray(coverageResponse.data) ? coverageResponse.data : [])
         setStatus(statusResponse.data)
-        setMessage(data?.status === 'failed'
-          ? `Market history failed: ${data?.error || 'upstream data is unavailable'}`
-          : `Loaded ${Number(data?.rows_stored || 0).toLocaleString()} real historical observations for signal analysis.`)
+        if (data?.league !== league || !['completed', 'failed'].includes(data.status)) {
+          setMessage(`No import confirmed for ${league}. Use Load Market History to start one.`)
+        } else if (data.status === 'failed') {
+          setMessage(data.error || 'Market history import failed. Try again later.')
+        } else {
+          setMessage(`Market history import finished for ${league}. Check the sample count for coverage.`)
+        }
       } catch {
-        if (!cancelled) timer = setTimeout(poll, 2000)
+        if (cancelled) return
+        if (++failures < 3) timer = setTimeout(poll, 2000)
+        else setLoadError('Lost contact with the collector. Retry to check progress.')
       }
     }
     timer = setTimeout(poll, 1000)
     return () => { cancelled = true; clearTimeout(timer) }
-  }, [historyState?.status, league])
+  }, [historyState?.status, league, loadError])
 
   const loadMarketHistory = async () => {
     setHistoryStarting(true)
-    setMessage('Loading real market history in the background…')
+    setMessage('')
     try {
       const { data } = await api.post('/market/history/backfill', { league })
       setHistoryState(data)
@@ -243,46 +272,55 @@ function ReadinessPanel({ league }) {
 
   const backfillCurrency = async () => {
     setBackfilling(true)
-    setMessage('Currency Exchange backfill started in the background; this can take a few minutes and remains local.')
+    setExchangeMessage('Requesting Currency Exchange history…')
     try {
       const { data } = await api.post('/cx/backfill', { max_hours: 168 })
       setBackfillState((current) => ({ ...current, ...data, backfill_status: data?.status === 'in_progress' || data?.status === 'started' ? 'running' : data?.status }))
-      if (data?.status === 'in_progress') setMessage('Currency Exchange backfill is already running in the background.')
+      setExchangeMessage(data?.status === 'in_progress'
+        ? 'Currency Exchange backfill is already running.'
+        : 'Currency Exchange backfill requested. This can take a few minutes.')
     } catch (error) {
-      setMessage(error.response?.data?.detail || 'Currency Exchange backfill could not start')
+      setExchangeMessage(error.response?.data?.detail || 'Currency Exchange backfill could not start')
     } finally {
       setBackfilling(false)
     }
   }
 
-  const snapshotSamples = coverage
-    .filter((row) => row.source === 'poe.ninja')
-    .reduce((max, row) => Math.max(max, Number(row.hours_present || 0)), 0)
-  const exchangeHours = Number(coverage.find((row) => row.category === 'Currency Exchange')?.hours_present || 0)
-  const historyRunning = ['running', 'started', 'in_progress'].includes(historyState?.status)
+  const snapshotSamples = signalSamples(coverage)
+  const exchangeHours = coverage.find((row) => row.category === 'Currency Exchange')?.hours_present
+  const rows = status?.rows_per_league
+  const leagueRows = rows ? (rows[league] ?? 0).toLocaleString() : '—'
+  const historyRunning = historyStarting || isImportActive(historyState?.status)
+  const exchangeRunning = backfilling || backfillState?.backfill_status === 'running'
   const waiting = snapshotSamples < 5
+  const refreshPanel = () => setRefresh((value) => value + 1)
+  const historyMessage = historyRunning
+    ? `Importing market history for ${historyStarting ? league : historyState?.league || league}…`
+    : message || (historyState?.status === 'failed' && historyState.league === league ? historyState.error : '')
 
   return <section className="terminal-panel readiness-panel" aria-labelledby="readiness-heading">
     <div className="panel-title">
       <h2 id="readiness-heading">Data readiness</h2>
-      <span>{loading ? 'CHECKING…' : waiting ? 'LOADING HISTORY' : `${snapshotSamples} signal samples · ${exchangeHours} exchange hours`}</span>
+      <span>{loading ? 'CHECKING…' : loadError ? 'UNAVAILABLE' : league}</span>
     </div>
-    {loading ? <LoadingState text={`Checking stored history for ${league}…`} /> : loadError ? <ErrorState message={loadError} /> : <>
+    {loading ? <LoadingState text={`Checking stored history for ${league}…`} /> : loadError ? <ErrorState message={loadError} onRetry={refreshPanel} /> : <>
       <p className="muted">{waiting
-        ? 'Loading real historical poe.ninja observations. Signals become available after five time-separated samples.'
-        : 'Signals use real stored observations. Imported daily history makes the most liquid items useful immediately; live snapshots continue expanding coverage. Capital planning applies stricter evidence gates and may correctly remain at WAIT.'}</p>
+        ? 'Signals need at least five time-separated samples. Load market history or let the collector gather more snapshots.'
+        : 'At least one category has five samples. Individual items may still lack history, and capital planning can still return WAIT.'}</p>
       <div className="metric-grid">
         <div className="metric"><span>Signal readiness</span><strong>{waiting ? 'SIGNALS WAITING' : 'SIGNALS READY'}</strong></div>
-        <div className="metric"><span>Snapshot rows</span><strong>{status?.total_rows?.toLocaleString?.() || '0'}</strong></div>
-        <div className="metric"><span>Signal samples</span><strong>{snapshotSamples}</strong></div>
-        <div className="metric"><span>Exchange history hours</span><strong>{exchangeHours}</strong></div>
+        <div className="metric"><span>Snapshot rows</span><strong>{leagueRows}</strong></div>
+        <div className="metric"><span>Best category samples</span><strong>{snapshotSamples}</strong></div>
+        <div className="metric"><span>Exchange history hours</span><strong>{exchangeHours ?? '—'}</strong></div>
         <div className="metric"><span>Last snapshot</span><strong>{status?.last_snapshot_per_league?.[league] ? new Date(status.last_snapshot_per_league[league]).toLocaleString() : 'Not yet'}</strong></div>
       </div>
       <div className="form-actions">
-        <button className="btn-secondary" type="button" disabled={historyStarting || historyRunning} onClick={loadMarketHistory}>{historyStarting || historyRunning ? 'MARKET HISTORY LOADING…' : 'LOAD MARKET HISTORY'}</button>
-        <button className="btn-secondary" type="button" disabled={backfilling || backfillState?.backfill_status === 'running'} onClick={backfillCurrency}>{backfilling || backfillState?.backfill_status === 'running' ? 'EXCHANGE BACKFILL RUNNING…' : 'BACKFILL CURRENCY EXCHANGE'}</button>
+        <button className="btn-secondary" type="button" disabled={historyRunning} onClick={loadMarketHistory}>{historyRunning ? 'MARKET HISTORY LOADING…' : 'LOAD MARKET HISTORY'}</button>
+        <button className="btn-secondary" type="button" disabled={exchangeRunning} onClick={backfillCurrency}>{exchangeRunning ? 'EXCHANGE BACKFILL RUNNING…' : 'BACKFILL CURRENCY EXCHANGE'}</button>
+        <button className="text-button" type="button" disabled={historyRunning || exchangeRunning} onClick={refreshPanel}>REFRESH STATUS</button>
       </div>
-      {message && <p className="paper-note">{message}</p>}
+      {historyMessage && <p role="status" className="paper-note">{historyMessage}</p>}
+      {exchangeMessage && <p role="status" className="paper-note">{exchangeMessage}</p>}
     </>}
   </section>
 }

@@ -243,3 +243,25 @@ def test_flip_request_reuses_one_http_client(monkeypatch):
     )))
     assert result and result[0]["itemId"] == "test-item"
     assert len(clients) == 1
+
+
+def test_snapshot_status_keeps_counts_and_timestamps_per_league(monkeypatch, tmp_path):
+    monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "snapshots.db"))
+
+    async def exercise():
+        empty = await main.snapshot_status()
+        assert empty["rows_per_league"] == {}
+        assert empty["total_rows"] == 0
+        for league, item, hour in [("Old", "a", 1), ("New", "b", 2), ("Old", "c", 3)]:
+            await database.insert_snapshots([{
+                "league": league, "category": "Currency", "item_id": item,
+                "item_name": item, "price_chaos": 1,
+            }], f"2026-01-01T0{hour}:00:00+00:00")
+        return await main.snapshot_status()
+
+    status = run(exercise())
+    assert status["total_rows"] == 3
+    assert status["rows_per_league"] == {"Old": 2, "New": 1}
+    assert status["last_snapshot_per_league"] == {
+        "Old": "2026-01-01T03:00:00+00:00", "New": "2026-01-01T02:00:00+00:00",
+    }
